@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Text.Json;
+using System.Threading.Tasks;
 using ModelContextProtocol.Server;
 
 namespace SwaggerMcpServer;
@@ -49,10 +50,10 @@ public static class SwaggerTools
     }
 
     [McpServerTool(Name = "get_component_schema"), Description("Return raw JSON (OpenAPI v3 shape) for a component schema by name.")]
-    public static string GetComponentSchema(OpenApiService svc, [Description("Schema name under components/schemas")] string name)
+    public static async Task<string> GetComponentSchema(OpenApiService svc, [Description("Schema name under components/schemas")] string name)
     {
         EnsureLoaded(svc);
-        var json = svc.GetComponentSchemaJson(name);
+        var json = await svc.GetComponentSchemaJson(name);
         // Wrap to keep MCP responses consistent
         return JsonSerializer.Serialize(new { name, schema = JsonDocument.Parse(json).RootElement }, _jsonOptions);
     }

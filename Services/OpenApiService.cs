@@ -1,8 +1,9 @@
+
 using System.Text.RegularExpressions;
+using System.Threading.Tasks;
 using Microsoft.OpenApi;
 using Microsoft.OpenApi.Extensions;
 using Microsoft.OpenApi.Models;
-using Microsoft.OpenApi.Readers;
 using SwaggerMcpServer.Models;
 
 namespace SwaggerMcpServer;
@@ -28,43 +29,19 @@ public sealed class OpenApiService
 
     public async Task LoadAsync(string source, CancellationToken ct = default)
     {
-        string text;
-        if (Uri.TryCreate(source, UriKind.Absolute, out var uri) &&
-            (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps))
-        {
-            var http = _httpClientFactory.CreateClient();
-            using var resp = await http.GetAsync(uri, ct);
-            var contentType = resp.Content.Headers.ContentType?.ToString() ?? "(unknown)";
-            var status = (int)resp.StatusCode;
-            text = await resp.Content.ReadAsStringAsync(ct);
 
-            Console.Error.WriteLine($"[OpenAPI] HTTP {status}, Content-Type: {contentType}, Len: {text.Length}");
-            Console.Error.WriteLine($"[OpenAPI] Preview: {text.Trim().Replace("\n", " ").Replace("\r", " ")}".Substring(0, Math.Min(300, text.Length)));
-        }
-        else
-        {
-            text = await File.ReadAllTextAsync(source, ct);
-            Console.Error.WriteLine($"[OpenAPI] File len: {text.Length}");
-            Console.Error.WriteLine($"[OpenAPI] Preview: {text.Trim().Replace("\n", " ").Replace("\r", " ")}".Substring(0, Math.Min(300, text.Length)));
-        }
 
-        // Yaygın HTML/boş içerik kontrolleri
-        var trimmed = text.TrimStart();
-        if (string.IsNullOrWhiteSpace(trimmed))
-            throw new InvalidOperationException("OpenAPI source returned empty content.");
-        if (trimmed.StartsWith("<"))
-            throw new InvalidOperationException("Got HTML instead of OpenAPI JSON/YAML. Are you hitting the UI or a 401/404 page? Use .../swagger/v1/swagger.json");
-
-        var reader = new OpenApiStringReader(new OpenApiReaderSettings
-        {
-            ReferenceResolution = ReferenceResolutionSetting.DoNotResolveReferences,
-        });
-
-        OpenApiDiagnostic diag;
         OpenApiDocument? doc;
         try
         {
-            doc = reader.Read(text, out diag);
+
+            var d = await OpenApiDocument.LoadAsync(source, new Microsoft.OpenApi.Reader.OpenApiReaderSettings
+            {
+
+            });
+
+            doc = d?.Document;
+
         }
         catch (Exception ex)
         {
@@ -72,10 +49,6 @@ public sealed class OpenApiService
             throw new InvalidOperationException($"OpenAPI parse failed: {ex.Message}. Hint: Check that the URL returns raw JSON/YAML, not HTML.", ex);
         }
 
-        if (diag?.Errors?.Count > 0)
-        {
-            Console.Error.WriteLine($"[OpenAPI] Diagnostics: {string.Join("; ", diag.Errors.Select(e => e.Message))}");
-        }
 
         Document = doc ?? throw new InvalidOperationException("Failed to read OpenAPI document (null).");
         LoadedAt = DateTimeOffset.UtcNow;
@@ -147,15 +120,18 @@ public sealed class OpenApiService
     public IReadOnlyList<string> ListComponentSchemas()
         => Document?.Components?.Schemas?.Keys?.OrderBy(k => k, StringComparer.OrdinalIgnoreCase).ToList() ?? [];
 
-    public string GetComponentSchemaJson(string name)
+    public async Task<string> GetComponentSchemaJson(string name)
     {
+
         if (Document?.Components?.Schemas is null || !Document.Components.Schemas.TryGetValue(name, out var schema))
             throw new KeyNotFoundException($"Schema '{name}' not found in components.");
         // Serialize OpenApiSchema to JSON (OpenAPI v3)
-        return schema.SerializeAsJson(OpenApiSpecVersion.OpenApi3_0);
+
+        var str = await schema.SerializeAsJsonAsync(OpenApiSpecVersion.OpenApi3_0);
+        return str;
     }
 
-    public OperationDetails GetOperationDetails(string? operationId, string? method, string? path)
+    public async Task<OperationDetails> GetOperationDetails(string? operationId, string? method, string? path)
     {
         (string Path, string Method, OpenApiOperation Op) tuple;
 
@@ -177,23 +153,23 @@ public sealed class OpenApiService
         var (p, m, op) = tuple;
 
         // Parameters
-        var parameters = (op.Parameters ?? new List<OpenApiParameter>())
-            .Select(param => new ParameterInfo
-            {
-                Name = param.Name,
-                In = param.In?.ToString() ?? string.Empty,
-                Required = param.Required,
-                SchemaJson = param.Schema?.SerializeAsJson(OpenApiSpecVersion.OpenApi3_0)
-            })
-            .ToList();
+        var parametersTask = op.Parameters?.Select(async param => new ParameterInfo
+        {
+            Name = param.Name,
+            In = param.In?.ToString() ?? string.Empty,
+            Required = param.Required,
+            SchemaJson = await param.Schema.SerializeAsJsonAsync(OpenApiSpecVersion.OpenApi3_0)
+        }).ToList();
 
+        var parame = await Task.WhenAll(parametersTask);
+        var parameters = parame.ToList();
         // Request body
         var reqBodies = new List<BodyPart>();
         if (op.RequestBody is OpenApiRequestBody rb && rb.Content is not null)
         {
             foreach (var (mediaType, content) in rb.Content)
             {
-                var schemaJson = content.Schema?.SerializeAsJson(OpenApiSpecVersion.OpenApi3_0);
+                var schemaJson = await content.Schema?.SerializeAsJsonAsync(OpenApiSpecVersion.OpenApi3_0);
                 reqBodies.Add(new BodyPart
                 {
                     MediaType = mediaType,
@@ -223,7 +199,7 @@ public sealed class OpenApiService
                 {
                     StatusCode = statusCode,
                     MediaType = mediaType,
-                    SchemaJson = content.Schema?.SerializeAsJson(OpenApiSpecVersion.OpenApi3_0)
+                    SchemaJson = await content.Schema?.SerializeAsJsonAsync(OpenApiSpecVersion.OpenApi3_0)
                 });
             }
         }
